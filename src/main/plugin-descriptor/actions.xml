@@ -347,4 +347,15 @@
                     text="States" description="Sort By States" icon="LeetCodeEditorIcons.SORT_ASC"/>
         </group>
 
+        <action id="lclab.RunAction" class="com.shrisheshpratik.lclab.LabRunAction"
+                text="LC Lab: Run" description="Run this problem locally with LC Lab"
+                icon="com.shrisheshpratik.lclab.LabIcons.RUN">
+            <add-to-group groupId="RunMenu" group-id="RunMenu" anchor="first"/>
+        </action>
+        <action id="lclab.DebugAction" class="com.shrisheshpratik.lclab.LabDebugAction"
+                text="LC Lab: Debug" description="Debug the pinned LC Lab case"
+                icon="com.shrisheshpratik.lclab.LabIcons.DEBUG">
+            <add-to-group groupId="RunMenu" group-id="RunMenu" anchor="first"/>
+        </action>
+
     </actions>

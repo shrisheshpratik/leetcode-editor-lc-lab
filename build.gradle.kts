@@ -85,7 +85,7 @@ dependencies {
 
     intellijPlatform {
         create(platformType, platformVersion)
-        bundledPlugins("com.intellij.modules.jcef")
+        bundledPlugins("com.intellij.modules.jcef", "PythonCore")
         testFramework(TestFrameworkType.Starter, configurationName = "integrationTestImplementation")
         testFramework(TestFrameworkType.Platform)
     }
@@ -100,21 +100,15 @@ intellijPlatform {
             layout.projectDirectory.file(pluginDescription.get())
         ).asText.get()
 
-        val changelog = project.changelog
-        changeNotes = with(changelog) {
-            val currentVersion = project.version.toString()
-            val stableVersion = currentVersion.substringBefore('-')
-            renderItem(
-                (getOrNull(currentVersion)
-                    ?: getOrNull("$currentVersion.0")
-                    ?: getOrNull(stableVersion)
-                    ?: getOrNull("$stableVersion.0")
-                    ?: getUnreleased())
-                    .withHeader(false)
-                    .withEmptySections(false),
-                Changelog.OutputType.HTML,
-            )
-        }
+        changeNotes = """
+            <h3>LC Lab 9.0.1</h3>
+            <ul>
+              <li>LeetCode Editor 9.0 with the LC Lab tool window added</li>
+              <li>Local run/debug of every example and your own cases inside the IDE</li>
+              <li>Breakpoints bind in <code>class Solution</code>; submit region untouched</li>
+              <li>Function and design (operations-array) questions, in-place and any-order answers</li>
+            </ul>
+        """.trimIndent()
 
         ideaVersion {
             sinceBuild = pluginSinceBuild

@@ -2,7 +2,7 @@
     <id>leetcode-editor</id>
     <name>LeetCode Editor</name>
     <version>8.1</version>
-    <vendor email="shuzijun0109@gmail.com" url="https://github.com/shuzijun/leetcode-editor">shuzijun</vendor>
+    <vendor url="https://github.com/shrisheshpratik/leetcode-editor-lc-lab">shrisheshpratik</vendor>
 
     <description><![CDATA[]]></description>
 
@@ -13,6 +13,7 @@
 
     <depends>com.intellij.modules.lang</depends>
     <depends>com.intellij.modules.jcef</depends>
+    <depends>com.intellij.modules.python</depends>
 
     <application-components>
 
@@ -44,6 +45,8 @@
                     factoryClass="com.shuzijun.leetcode.plugin.window.WindowFactory" />
         <toolWindow id="Leetcode Console" secondary="false" icon="LeetCodeEditorIcons.LEETCODE_TOOL_WINDOW" anchor="bottom"
                     factoryClass="com.shuzijun.leetcode.plugin.window.ConsoleWindowFactory" />
+        <toolWindow id="LC Lab" secondary="false" icon="com.shrisheshpratik.lclab.LabIcons.TOOL_WINDOW" anchor="right"
+                    factoryClass="com.shrisheshpratik.lclab.LabToolWindowFactory" />
         <applicationService serviceImplementation="com.shuzijun.leetcode.plugin.product.DefaultPersistentConfig"/>
         <projectService serviceImplementation="com.shuzijun.leetcode.plugin.product.DefaultProjectConfig"/>
         <projectService serviceImplementation="com.shuzijun.leetcode.plugin.product.DefaultStatisticsData"/>
