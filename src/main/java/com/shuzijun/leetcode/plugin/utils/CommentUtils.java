@@ -13,7 +13,10 @@ import java.util.regex.Pattern;
  */
 public class CommentUtils {
 
-    private static final Pattern subPattern = Pattern.compile("<sup>(<span.*>?)?([0-9abcdeghijklmnoprstuvwxyz\\+\\-\\*=\\(\\)\\.\\/]+)(</span>)?</sup>?");
+    // The span group must be lazy: a greedy ".*" matches to the last '>' in
+    // the whole description and deletes everything in between (some
+    // descriptions wrap a superscript in <span style="...">).
+    private static final Pattern subPattern = Pattern.compile("<sup>(<span.*?>)?([0-9abcdeghijklmnoprstuvwxyz\\+\\-\\*=\\(\\)\\.\\/]+)(</span>)?</sup>?");
 
     public static String createComment(String html, CodeTypeEnum codeTypeEnum, Config config) {
         boolean isSupportMultilineComment =  config.getMultilineComment() && StringUtils.isNotBlank(codeTypeEnum.getMultiLineComment());

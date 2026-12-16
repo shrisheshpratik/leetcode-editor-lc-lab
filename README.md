@@ -21,9 +21,9 @@
 
 ## ⬇️ Download & install
 
-**➡️ [Download the latest release (`leetcode-editor-9.0.1.zip`)](https://github.com/shrisheshpratik/leetcode-editor-lc-lab/releases/download/v9.0.1/leetcode-editor-9.0.1.zip)**
+**➡️ [Download the latest release (`leetcode-editor-9.0.2.zip`)](https://github.com/shrisheshpratik/leetcode-editor-lc-lab/releases/download/v9.0.2/leetcode-editor-9.0.2.zip)**
 
-1. Download `leetcode-editor-9.0.1.zip` from the link above (or the [Releases page](https://github.com/shrisheshpratik/leetcode-editor-lc-lab/releases)).
+1. Download `leetcode-editor-9.0.2.zip` from the link above (or the [Releases page](https://github.com/shrisheshpratik/leetcode-editor-lc-lab/releases)).
 2. In your IDE: **Settings → Plugins → ⚙ → Install plugin from disk…** and pick the downloaded zip.
 3. Restart the IDE, configure a **Python SDK**, and configure the plugin (**File → Settings → Tools → LeetCode plugin**: site, code type Python, login).
 4. Open the **LeetCode** tool window (left) to sign in and load questions; open a Python problem and show **LC Lab** (right stripe) to run/debug it locally. *LC Lab: Run / Debug* are also in the Run menu.

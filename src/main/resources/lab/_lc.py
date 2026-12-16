@@ -63,6 +63,7 @@ import sys
 import time
 import traceback
 import typing
+from html.parser import HTMLParser
 
 
 # --------------------------------------------------------------------------
@@ -121,11 +122,176 @@ _TYPING_NAMES = {
 # --------------------------------------------------------------------------
 # Parsing the examples out of the header comments
 # --------------------------------------------------------------------------
-_INPUT_LABEL_RE = re.compile(r"^(?:Example\s*\d+\s*:?\s*)?Input\s*:?\s*(.*)$", re.I)
-_OUTPUT_LABEL_RE = re.compile(r"^(?:Example\s*\d+\s*:?\s*)?Output\s*:?\s*(.*)$", re.I)
-_STOP_LABEL_RE = re.compile(r"^(Explanation|Note|Constraints|Follow\s*-?\s*up|Example\b)", re.I)
 _REGION_RE = re.compile(r"leetcode submit region begin")
 _SECTION_RE = re.compile(r"^#\s*@lc code=start", re.I)
+_INVISIBLE = dict.fromkeys(
+    map(ord, "\u200b\u200c\u200d\u2060\ufeff\u200e\u200f\u00ad"), None
+)
+_INVISIBLE[0x00A0] = " "
+_BLOCK_TAGS = {
+    "p", "div", "pre", "li", "tr", "table", "ul", "ol", "h1", "h2", "h3",
+    "h4", "h5", "h6", "section", "article", "blockquote", "hr", "dt", "dd", "dl",
+}
+
+
+def _clean_text(text: str) -> str:
+    """Normalise invisible characters that sometimes ride along in descriptions."""
+    return text.translate(_INVISIBLE)
+
+
+class _HTMLText(HTMLParser):
+    """HTML -> text lines: block boundaries become newlines, <pre> is kept."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self.pre = 0
+        self.skip = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style"):
+            self.skip += 1
+        elif tag == "pre":
+            self.pre += 1
+            self.parts.append("\n")
+        elif tag == "br":
+            self.parts.append("\n")
+        elif tag in _BLOCK_TAGS:
+            self.parts.append("\n")
+
+    def handle_startendtag(self, tag, attrs):
+        if tag == "br" or tag in _BLOCK_TAGS:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style"):
+            self.skip = max(0, self.skip - 1)
+        elif tag == "pre":
+            self.pre = max(0, self.pre - 1)
+            self.parts.append("\n")
+        elif tag in _BLOCK_TAGS:
+            self.parts.append("\n")
+
+    def handle_data(self, data):
+        if self.skip:
+            return
+        if self.pre:
+            self.parts.append(data.replace("\r\n", "\n").replace("\r", "\n"))
+        else:
+            self.parts.append(re.sub(r"\s+", " ", data))
+
+
+_HTML_MARKUP_RE = re.compile(
+    r"</?(?:p|pre|div|ul|ol|li|h[1-6]|table|tr|td|th|blockquote|strong|em|code|span|br|sup|sub)(?:\s[^<>]*)?/?>"
+)
+
+
+def _looks_like_html(text: str) -> bool:
+    """Only raw-HTML headers (HTML content mode), not prose mentioning tags.
+
+    Plain description text legitimately contains '<' comparisons and sample
+    markup like '<DIV>' or '<TAG>', so require real lowercase HTML markup
+    with closing block tags.
+    """
+    if "&nbsp;" in text and re.search(r"</(?:p|div|pre|li|td|h[1-6])>", text):
+        return True
+    tags = _HTML_MARKUP_RE.findall(text)
+    if len(tags) < 3:
+        return False
+    return re.search(r"</(?:p|div|pre|ul|ol|li|h[1-6]|table|blockquote)>", text) is not None
+
+
+def _html_to_lines(text: str) -> list[str]:
+    parser = _HTMLText()
+    parser.feed(text)
+    parser.close()
+    joined = _clean_text("".join(parser.parts))
+    lines: list[str] = []
+    for raw in joined.splitlines():
+        line = raw.strip()
+        if line:
+            lines.append(line)
+    return lines
+
+
+def _strip_comment_marker(raw: str) -> str:
+    """Remove the leading '#' and exactly one space the editor wrote.
+
+    Trailing spaces are kept: the 80-column wrapper breaks lines after a
+    space, and joining wrapped lines with "" must restore that space.
+    """
+    line = raw.rstrip("\r\n")
+    indent = len(line) - len(line.lstrip())
+    if indent < len(line) and line[indent] == "#":
+        body = line[indent + 1:]
+        if body.startswith(" "):
+            body = body[1:]
+        return body
+    return line
+
+
+def _comment_lines(source: str) -> list[str]:
+    """Description lines at the top of the file (also see _header_lines)."""
+    return _header_lines(source)
+
+
+def _header_lines(source: str) -> list[str]:
+    """Plain-text lines of the problem description at the top of the file.
+
+    Handles the default ``# `` comment block, docstring headers (multiline
+    comment mode) and raw-HTML headers (HTML content mode).
+    """
+    lines = source.splitlines()
+    bodies: list[str] = []
+    seen = False
+    i = 0
+    while i < len(lines):
+        raw = lines[i]
+        stripped = raw.strip()
+        if _REGION_RE.search(stripped) or stripped.startswith("# @lc code=start"):
+            break
+        if not seen and (
+            stripped == ""
+            or stripped.startswith("#!")
+            or re.match(r"^from\s+__future__\s+import\b", stripped)
+            or re.match(r"^#.*coding[:=]", stripped)
+        ):
+            i += 1
+            continue
+        if stripped.startswith("#"):
+            bodies.append(_strip_comment_marker(raw))
+            seen = True
+            i += 1
+            continue
+        if not seen and ('"""' in stripped or "'''" in stripped):
+            quote = '"""' if '"""' in stripped else "'''"
+            head, _, tail = stripped.partition(quote)
+            if not head.strip() and quote in tail:
+                # single-line docstring: """text"""
+                bodies.append(tail.split(quote, 1)[0])
+                i += 1
+            else:
+                if tail:
+                    bodies.append(tail)
+                i += 1
+                while i < len(lines):
+                    chunk = lines[i]
+                    if quote in chunk:
+                        before = chunk.split(quote, 1)[0]
+                        if before:
+                            bodies.append(before)
+                        i += 1
+                        break
+                    bodies.append(chunk)
+                    i += 1
+            seen = True
+            continue
+        break
+
+    text = "\n".join(bodies)
+    if _looks_like_html(text):
+        return _html_to_lines(text)
+    return [_clean_text(line) for line in bodies]
 
 
 def split_top_level(text: str) -> list[str]:
@@ -160,15 +326,59 @@ def split_top_level(text: str) -> list[str]:
     return [p.strip() for p in parts if p.strip()]
 
 
+def _replace_hash_placeholders(text: str) -> str:
+    """Standalone '#' inside a literal (tree level separators) -> "#" string."""
+    out: list[str] = []
+    quote = None
+    esc = False
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if quote:
+            out.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in "\"'":
+            quote = ch
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "#":
+            prev = text[i - 1] if i > 0 else ""
+            j = i + 1
+            while j < n and text[j] in " \t":
+                j += 1
+            nxt = text[j] if j < n else ""
+            if prev in "[, \t" or prev == "":
+                if nxt in ",] \t" or nxt == "":
+                    out.append('"#"')
+                    i += 1
+                    continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def parse_value(text: str):
     """Turn a LeetCode literal ('true', '[1,2]', '<quoted>', 3) into Python."""
-    t = text.strip()
+    t = _clean_text(text).strip()
     if not t:
         return t
     try:
         return json.loads(t)
     except Exception:
         pass
+    if "#" in t:
+        try:
+            return json.loads(_replace_hash_placeholders(t))
+        except Exception:
+            pass
     try:
         return ast.literal_eval(t)
     except Exception:
@@ -209,68 +419,70 @@ def _balanced(text: str) -> bool:
     return depth == 0 and quote is None
 
 
-def _join_wrapped(lines: list[str]) -> str:
-    """Reassemble lines the plugin wrapped at 80 columns.
+def _scan_string_end(text: str, start: int) -> int:
+    quote = text[start]
+    i, n = start + 1, len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == quote:
+            return i + 1
+        i += 1
+    return n
 
-    CommentUtils inserts the break at punctuation or inside long tokens, so
-    gluing with no separator restores the original text exactly (a space that
-    was there is still there). Adding one would corrupt strings with spaces
-    and numbers split across lines.
-    """
-    return "".join(lines)
 
-
-def _split_arguments(text: str) -> list[str]:
-    """Split "a = 1, b = [2] c = 3" into one part per argument.
-
-    LeetCode wraps long inputs, so two named arguments can end up glued
-    together without a comma; splitting at a top-level identifier followed by
-    "=" recovers them.
-    """
-    parts = []
-    for chunk in split_top_level(text):
-        depth, quote, esc = 0, None, False
-        start = 0
-        i = 0
-        while i < len(chunk):
-            ch = chunk[i]
+def _take_literal_chunk(text: str, start: int) -> tuple[str, int]:
+    """Take one bracket group / string / scalar from text starting at start."""
+    n = len(text)
+    ch = text[start]
+    if ch in "[{(":
+        depth = 0
+        i = start
+        quote = None
+        esc = False
+        while i < n:
+            c = text[i]
             if quote:
                 if esc:
                     esc = False
-                elif ch == "\\":
+                elif c == "\\":
                     esc = True
-                elif ch == quote:
+                elif c == quote:
                     quote = None
-            else:
-                if ch in "\"'":
-                    quote = ch
-                elif ch in "[{(":
-                    depth += 1
-                elif ch in "]})":
-                    depth = max(0, depth - 1)
-                elif depth == 0 and ch == "=":
-                    match = re.search(r"([A-Za-z_]\w*)\s*$", chunk[start:i])
-                    begin = start + match.start() if match else None
-                    if begin is not None and begin > start:
-                        head = chunk[start:begin].strip()
-                        if head:
-                            parts.append(head)
-                        start = begin
+            elif c in "\"'":
+                quote = c
+            elif c in "[{(":
+                depth += 1
+            elif c in "]})":
+                depth -= 1
+                if depth == 0:
+                    return text[start:i + 1], i + 1
             i += 1
-        tail = chunk[start:].strip()
-        if tail:
-            parts.append(tail)
-    return parts
+        return text[start:], n
+    if ch in "\"'":
+        end = _scan_string_end(text, start)
+        return text[start:end], end
+    i = start
+    while i < n and text[i] not in ", \t\r\n[{\"'":
+        i += 1
+    if i == start:
+        i = start + 1
+    return text[start:i], i
 
 
 def parse_sequence(text: str) -> list:
-    """Parse one or more JSON-ish values written back to back.
+    """Parse one or more literal values written back to back.
 
-    Design problems use two arrays on separate lines
+    Design problems put two arrays on separate lines
     (``["LRUCache", ...]`` then ``[[2], [1, 1], ...]``) and positional
-    function problems use ``[1,2,3], 4``; both become a list of values.
+    function problems write ``[1,2,3], 4``; both become a list of values.
+    JSON is tried first, then Python literals (single-quoted arrays).
     """
-    values, index, size = [], 0, len(text)
+    text = _clean_text(text).strip()
+    values: list = []
+    index, size = 0, len(text)
     decoder = json.JSONDecoder()
     while index < size:
         while index < size and text[index] in " \t\r\n,":
@@ -279,99 +491,280 @@ def parse_sequence(text: str) -> list:
             break
         try:
             value, end = decoder.raw_decode(text, index)
-        except json.JSONDecodeError:
-            return [parse_value(part) for part in split_top_level(text)]
-        values.append(value)
+            values.append(value)
+            index = end
+            continue
+        except Exception:
+            pass
+        chunk, end = _take_literal_chunk(text, index)
+        if end <= index:
+            break
+        values.append(parse_value(chunk))
         index = end
     return values
 
 
 def _strip_explanation(text: str) -> str:
-    return re.split(r"\s+Explanation\s*:", text, maxsplit=1)[0].strip()
+    return re.split(r"\s*(?:Explanation|解释)\s*[:：]", text, maxsplit=1, flags=re.I)[0].strip()
 
 
-def _comment_lines(source: str) -> list[str | None]:
-    """Header comment lines with the leading '#' removed (None = code line).
+def _scan_assignments(text: str) -> list[tuple[int, int, str]]:
+    """(name_start, value_start, name) for every top-level ``name =`` chunk.
 
-    The plugin writes ``# `` before the content of each line, so exactly one
-    space after the ``#`` belongs to the marker. Everything else - including
-    trailing spaces, which is where the 80-column wrapper puts its break - is
-    part of the problem text and must be preserved.
+    Works for comma-separated arguments (``nums = [1,2], k = 2``) and for
+    arguments written on separate lines without commas.
     """
-    lines: list[str | None] = []
-    for raw in source.splitlines():
-        stripped = raw.strip()
-        if _REGION_RE.search(stripped) or stripped.startswith("# @lc code=start"):
-            break
-        if stripped.startswith("#"):
-            body = stripped[1:]
-            if body.startswith(" "):
-                body = body[1:]
-            lines.append(body)
-        else:
-            lines.append(None)
-    return lines
+    found: list[tuple[int, int, str]] = []
+    i, n = 0, len(text)
+    quote = None
+    esc = False
+    depth = 0
+    while i < n:
+        ch = text[i]
+        if quote:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in "\"'":
+            quote = ch
+            i += 1
+            continue
+        if ch in "[{(":
+            depth += 1
+            i += 1
+            continue
+        if ch in "]})":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if depth == 0 and (ch.isalpha() or ch == "_"):
+            j = i + 1
+            while j < n and (text[j].isalnum() or text[j] == "_"):
+                j += 1
+            k = j
+            while k < n and text[k] in " \t\r\n":
+                k += 1
+            if k < n and text[k] == "=" and (k + 1 >= n or text[k + 1] != "="):
+                found.append((i, k + 1, text[i:j]))
+                i = k + 1
+                continue
+            i = j
+            continue
+        i += 1
+    return found
 
 
 def _commit_input(pending: dict, body: str) -> None:
-    body = body.strip()
-    if not body:
+    text = _clean_text(body).strip()
+    if not text:
         return
-    pending["raw"] = body
-    named = False
-    for part in split_top_level(body):
-        name, sep, val = part.partition("=")
-        if sep and re.fullmatch(r"[A-Za-z_]\w*", name.strip()):
-            pending["inputs"][name.strip()] = parse_value(val)
-            named = True
-    if named:
+    pending["raw"] = text
+    assigns = _scan_assignments(text)
+    if assigns:
+        first = text[:assigns[0][0]].strip(" \t\r\n,")
+        named: dict = {}
+        for idx, (_start, value_start, name) in enumerate(assigns):
+            end = assigns[idx + 1][0] if idx + 1 < len(assigns) else len(text)
+            raw_value = text[value_start:end].strip(" \t\r\n,").strip()
+            named[name] = parse_value(raw_value)
+        if first:
+            values = parse_sequence(first)
+            if values:
+                pending["inputs"]["_positional"] = values
+        pending["inputs"].update(named)
         return
-    values = parse_sequence(body)
+    values = parse_sequence(text)
     if len(values) == 1:
         pending["inputs"]["_positional"] = [values[0]]
     else:
         pending["inputs"]["_positional"] = values
 
 
+_HEADING_RE = re.compile(r"^(?:Example|示例)\s*(\d+)?\s*[:：]?\s*$", re.I)
+_INPUT_LABEL_RE = re.compile(r"^(?:Input|输入)\s*[:：]\s*(.*)$|^(?:Input|输入)\s*$")
+_OUTPUT_LABEL_RE = re.compile(r"^(?:Output|输出)\s*[:：]\s*(.*)$|^(?:Output|输出)\s*$")
+_INPUT_PLAIN_RE = re.compile(r"^(?:Input|输入)\s+(.+)$")
+_OUTPUT_PLAIN_RE = re.compile(r"^(?:Output|输出)\s+(.+)$")
+_STOP_RE = re.compile(
+    r"^(?:Explanation|解释|Note|注意|Constraints|提示|Follow\s*-?\s*up|Followup)\b", re.I
+)
+# Labels that can appear inline (collapsed descriptions / HTML).
+_LABEL_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:"
+    r"(?:Example|示例)\s*\d+\s*[:：]?"
+    r"|(?:Explanation|解释|Constraints|提示|Note|注意)\s*[:：]?"
+    r"|(?:(?-i:Input)|输入)\s*[:：]"
+    r"|(?:(?-i:Output)|输出)\s*[:：]"
+    r")(?![A-Za-z0-9_])"
+)
+
+
+def _quote_mask(line: str) -> list[bool]:
+    mask = [False] * len(line)
+    quote = None
+    esc = False
+    for i, ch in enumerate(line):
+        if quote:
+            mask[i] = True
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch == '"':
+            quote = '"'
+            mask[i] = True
+        elif ch == "'" and (i == 0 or not line[i - 1].isalnum()):
+            quote = "'"
+            mask[i] = True
+    return mask
+
+
+def _split_label_line(line: str) -> list[str]:
+    """Split a collapsed line carrying several labels into one piece each."""
+    mask = _quote_mask(line)
+    positions = [m.start() for m in _LABEL_TOKEN_RE.finditer(line) if not mask[m.start()]]
+    if len(positions) < 2:
+        return [line]
+    pieces: list[str] = []
+    for idx, pos in enumerate(positions):
+        end = positions[idx + 1] if idx + 1 < len(positions) else len(line)
+        piece = line[pos:end].lstrip()
+        if piece.strip():
+            pieces.append(piece)
+    return pieces or [line]
+
+
+def _input_label(line: str) -> str | None:
+    m = _INPUT_LABEL_RE.match(line)
+    if m:
+        return m.group(1) or ""
+    m = _INPUT_PLAIN_RE.match(line)
+    if m:
+        rest = m.group(1)
+        if rest.startswith(("[", "{", '"', "'", "-")) or re.match(r"^\d", rest) or "=" in rest:
+            return rest
+    return None
+
+
+def _output_label(line: str) -> str | None:
+    m = _OUTPUT_LABEL_RE.match(line)
+    if m:
+        return m.group(1) or ""
+    m = _OUTPUT_PLAIN_RE.match(line)
+    if m:
+        rest = m.group(1)
+        if rest.startswith(("[", "{", '"', "'", "-")) or re.match(r"^\d", rest) or rest.lower() in (
+            "true", "false", "null", "none",
+        ):
+            return rest
+    return None
+
+
+def _quote_open(text: str) -> bool:
+    """True when text ends inside an unterminated quoted literal."""
+    quote = None
+    esc = False
+    for ch in text:
+        if quote:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == quote:
+                quote = None
+        elif ch in "\"'":
+            quote = ch
+    return quote is not None
+
+
+def _join_fragments(parts: list[str]) -> str:
+    """Rejoin a wrapped header value split across comment lines.
+
+    CommentUtils breaks lines longer than 80 columns at a punctuation char,
+    keeping the space before the break, so plain glue restores wrapped text.
+    But a literal ``\\n`` inside a quoted example value is turned into a real
+    line break by the editor (e.g. ``"dir\\n\\tsubdir1"``). A break inside
+    an open string on a short line (< 45 chars after the label prefix) is such a literal newline and
+    comes back as the escape sequence so the value stays valid JSON.
+    """
+    if not parts:
+        return ""
+    text = parts[0]
+    seglen = len(text)
+    for nxt in parts[1:]:
+        if _quote_open(text) and seglen < 45:
+            text += "\\n" + nxt
+            seglen = len(nxt)
+        else:
+            text += nxt
+            seglen += len(nxt)
+    return text
+
+
 def parse_examples(source: str) -> list[dict]:
     """Return [{'label','inputs','expected','has_expected'}, ...].
 
-    Handles both layouts LeetCode Editor writes into the header:
+    Handles the layouts LeetCode Editor writes into the header:
 
     * function problems - ``Input: s = "ab#c", t = "ad#c"`` on one line;
     * design problems  - ``Input`` then ``["LRUCache", "put", ...]`` and
-      ``[[2], [1, 1], ...]`` on following lines.
-
-    Long examples are wrapped by the plugin at ~80 columns, so an input is
-    collected until its brackets close instead of trusting the first line.
+      ``[[2], [1, 1], ...]`` on following lines;
+    * wrapped lines (the plugin breaks text at 80 columns) and collapsed
+      lines carrying Input and Output on the same line;
+    * raw-HTML and docstring headers when those editor options are on;
+    * Chinese labels (输入 / 输出) from leetcode.cn.
     """
+    lines: list[str] = []
+    for line in _header_lines(source):
+        lines.extend(_split_label_line(line))
+
     cases: list[dict] = []
     pending: dict | None = None
-    input_body: list[str] = []
-    output_body: list[str] = []
+    parts: list[str] = []
     mode: str | None = None
     label_number: int | None = None
 
-    def finish(case: dict) -> None:
-        cases.append(case)
+    def finalize(parse_output: bool = True) -> None:
+        nonlocal pending, parts, mode
+        if pending is None:
+            return
+        if mode == "input":
+            _commit_input(pending, _join_fragments(parts))
+        elif mode == "output" and parse_output:
+            text = _strip_explanation(_clean_text(_join_fragments(parts)).strip())
+            if text:
+                pending["expected"] = parse_value(text)
+                pending["has_expected"] = True
+        cases.append(pending)
+        pending = None
+        parts = []
+        mode = None
 
-    for body in _comment_lines(source):
-        if body is None:
-            continue
-        text = body.strip()
+    for raw_line in lines:
+        text = raw_line.strip()
         if not text:
             continue
 
-        heading = re.match(r"^Example\s+(\d+)\s*:?\s*$", text)
+        heading = _HEADING_RE.match(text)
         if heading:
-            label_number = int(heading.group(1))
+            if pending is not None:
+                finalize(parse_output=(mode == "output"))
+            label_number = int(heading.group(1)) if heading.group(1) else None
             continue
 
-        start = re.match(r"^Input\b\s*:?\s*(.*)$", text)
-        if start:
-            if pending is not None and mode in ("input", "output"):
-                # Previous example had no Output line; keep it out of the way.
-                pending = None
+        lead_trimmed = raw_line.lstrip()
+        inp = _input_label(lead_trimmed)
+        if inp is not None:
+            if pending is not None:
+                finalize(parse_output=(mode == "output"))
             pending = {
                 "raw": "",
                 "inputs": {},
@@ -379,40 +772,38 @@ def parse_examples(source: str) -> list[dict]:
                 "has_expected": False,
                 "example": label_number,
             }
-            input_body = [start.group(1).strip()]
-            output_body = []
+            parts = [inp]
             mode = "input"
             continue
 
-        out = re.match(r"^Output\b\s*:?\s*(.*)$", text)
-        if out and pending is not None:
+        out = _output_label(lead_trimmed)
+        if out is not None:
+            if pending is None:
+                continue
             if mode == "input":
-                _commit_input(pending, "".join(part for part in input_body if part))
-                mode = "output"
-            output_body = [out.group(1).strip()]
-            if output_body[0] and (
-                _balanced(output_body[0]) or output_body[0].lower() in ("true", "false", "null")
-            ):
-                pending["expected"] = parse_value(_strip_explanation(output_body[0]))
-                pending["has_expected"] = True
-                finish(pending)
-                pending = None
-                mode = None
+                _commit_input(pending, _join_fragments(parts))
+            mode = "output"
+            parts = [out]
+            joined = _join_fragments(parts).strip()
+            if joined and _balanced(joined):
+                finalize(parse_output=True)
+            continue
+
+        if _STOP_RE.match(text):
+            if pending is not None:
+                finalize(parse_output=(mode == "output"))
             continue
 
         if mode == "input":
-            input_body.append(text)
-            continue
+            parts.append(raw_line)
+        elif mode == "output":
+            parts.append(raw_line)
+            joined = _join_fragments(parts).strip()
+            if joined and _balanced(joined):
+                finalize(parse_output=True)
 
-        if mode == "output":
-            output_body.append(text)
-            joined = "".join(part for part in output_body if part)
-            if _balanced(joined):
-                pending["expected"] = parse_value(_strip_explanation(joined))
-                pending["has_expected"] = True
-                finish(pending)
-                pending = None
-                mode = None
+    if pending is not None:
+        finalize(parse_output=(mode == "output"))
 
     for index, case in enumerate(cases, 1):
         case["label"] = f"example {case.get('example') or index}"
@@ -1031,18 +1422,199 @@ def _empty_report(path: str | None) -> dict:
     }
 
 
-def ast_signature(source: str, wanted: str | None = None):
+def _example_param_names(cases) -> set[str] | None:
+    """Parameter names used by the examples (None when examples are positional)."""
+    for case in cases:
+        names = {k for k in case.get("inputs", {}) if k != "_positional"}
+        if names:
+            return names
+    return None
+
+
+def _choose_method(methods: list, names: set[str] | None):
+    """methods = [(name, detail, signature), ...]; pick the one examples fit."""
+    if not methods:
+        return None
+    if not names:
+        return methods[0]
+    best = methods[0]
+    best_score = None
+    for item in methods:
+        pnames = {p["name"] for p in item[1]}
+        score = 3 * len(names & pnames) - len(pnames - names)
+        if best_score is None or score > best_score:
+            best, best_score = item, score
+    return best
+
+
+def _parse_params_text(params_text: str) -> tuple[list[dict], list[str]]:
+    detail: list[dict] = []
+    rendered: list[str] = []
+    for part in split_top_level(params_text):
+        part = part.strip()
+        if not part or part in ("*", "/"):
+            continue
+        if part.startswith("**"):
+            part = part[2:].strip()
+        elif part.startswith("*"):
+            part = part[1:].strip()
+        depth = 0
+        quote = None
+        esc = False
+        colon = -1
+        eq = -1
+        for idx, ch in enumerate(part):
+            if quote:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == quote:
+                    quote = None
+            elif ch in "\"'":
+                quote = ch
+            elif ch in "[{(":
+                depth += 1
+            elif ch in "]})":
+                depth = max(0, depth - 1)
+            elif depth == 0 and ch == ":" and colon < 0:
+                colon = idx
+            elif depth == 0 and ch == "=" and eq < 0 and (idx + 1 >= len(part) or part[idx + 1] != "="):
+                if idx == 0 or part[idx - 1] not in "!<>=":
+                    eq = idx
+        has_default = eq != -1
+        if colon != -1 and (eq == -1 or colon < eq):
+            name = part[:colon].strip()
+            annotation = part[colon + 1:eq if eq != -1 else len(part)].strip()
+        elif eq != -1:
+            name = part[:eq].strip()
+            annotation = ""
+        else:
+            name = part.strip()
+            annotation = ""
+        if not name or not re.fullmatch(r"[A-Za-z_]\w*", name):
+            continue
+        if name in ("self", "cls"):
+            continue
+        detail.append({"name": name, "type": annotation, "hasDefault": has_default})
+        rendered.append(f"{name}: {annotation}" if annotation else name)
+    return detail, rendered
+
+
+def _regex_signature(source: str, wanted: str | None, names: set[str] | None):
+    """Signature recovery when ast.parse fails (e.g. a half-typed line)."""
+    text = re.sub(r'""".*?"""|\'\'\'.*?\'\'\'', "", source, flags=re.S)
+    lines = text.splitlines()
+    classes: list[tuple[str, list[str]]] = []
+    current: list[str] | None = None
+    for raw in lines:
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip())
+        m = re.match(r"^class\s+([A-Za-z_]\w*)\s*[:\(]", stripped)
+        if indent == 0 and m:
+            current = []
+            classes.append((m.group(1), current))
+            continue
+        if indent == 0:
+            current = None
+            continue
+        if current is not None:
+            current.append(raw)
+
+    def defs_of(block: list[str]):
+        out = []
+        i = 0
+        while i < len(block):
+            m = re.match(r"^\s+(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(", block[i])
+            if not m:
+                i += 1
+                continue
+            name = m.group(1)
+            buf = block[i][m.end():]
+            depth = 1
+            quote = None
+            esc = False
+            tail = ""
+            k = i
+            while True:
+                j = 0
+                while j < len(buf):
+                    ch = buf[j]
+                    if quote:
+                        if esc:
+                            esc = False
+                        elif ch == "\\":
+                            esc = True
+                        elif ch == quote:
+                            quote = None
+                    elif ch in "\"'":
+                        quote = ch
+                    elif ch == "(":
+                        depth += 1
+                    elif ch == ")":
+                        depth -= 1
+                        if depth == 0:
+                            tail = buf[j + 1:]
+                            break
+                    j += 1
+                if depth == 0:
+                    params_text = buf[:j]
+                    break
+                k += 1
+                if k >= len(block):
+                    params_text = buf
+                    tail = ""
+                    break
+                buf += "\n" + block[k]
+            if not name.startswith("_"):
+                detail, rendered = _parse_params_text(params_text)
+                sig = f"{name}({', '.join(rendered)})"
+                rm = re.search(r"->\s*(.+?)\s*:?\s*$", tail)
+                if rm:
+                    sig += " -> " + rm.group(1).strip().rstrip(":")
+                out.append((name, detail, sig))
+            i = k + 1
+        return out
+
+    if wanted:
+        for cname, block in classes:
+            if cname == wanted:
+                methods = [d[0] for d in defs_of(block)]
+                detail = [
+                    {"name": "operations", "type": "str[]", "hasDefault": False},
+                    {"name": "arguments", "type": "any[][]", "hasDefault": False},
+                ]
+                return cname, detail, f"{cname} \u00b7 " + "/".join(methods)
+
+    ordered = [c for c in classes if c[0] == "Solution"] + [c for c in classes if c[0] != "Solution"]
+    pool = []
+    for cname, block in ordered:
+        if cname in ("ListNode", "TreeNode", "Node"):
+            continue
+        pool.extend(defs_of(block))
+    chosen = _choose_method(pool, names)
+    if chosen is None:
+        return None, [], ""
+    name, detail, sig = chosen
+    return name, detail, sig
+
+
+def ast_signature(source: str, wanted: str | None = None, names: set[str] | None = None):
     """Read the Solution method signature without executing the file.
 
     Used by the IDE panel to build the case editor before anything has run,
     and also as a fallback when the module cannot be imported. For design
     problems (``class LRUCache`` plus an operations example) it reports the
-    class and its public methods instead of a Solution method.
+    class and its public methods instead of a Solution method. When several
+    public methods exist, the one whose parameters match the example inputs
+    is chosen (helpers above the real method no longer steal the fields).
     """
     try:
         tree = ast.parse(source)
     except SyntaxError:
-        return None, [], ""
+        return _regex_signature(source, wanted, names)
 
     def annotation(node):
         if node is None:
@@ -1053,50 +1625,65 @@ def ast_signature(source: str, wanted: str | None = None):
             return ""
 
     classes = [node for node in tree.body if isinstance(node, ast.ClassDef)]
+
+    def methods_of(cls):
+        out = []
+        for item in cls.body:
+            if not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) or item.name.startswith("_"):
+                continue
+            args = item.args
+            positional = list(args.posonlyargs) + list(args.args)
+            defaults = list(args.defaults)
+            first_default = len(positional) - len(defaults)
+            default_names = {
+                arg.arg for idx, arg in enumerate(positional) if idx >= first_default
+            }
+            for idx, default in enumerate(args.kw_defaults):
+                if default is not None and idx < len(args.kwonlyargs):
+                    default_names.add(args.kwonlyargs[idx].arg)
+            all_args = positional + list(args.kwonlyargs)
+            if all_args and all_args[0].arg in ("self", "cls"):
+                all_args = all_args[1:]
+            detail = []
+            rendered = []
+            for arg in all_args:
+                ann = annotation(arg.annotation)
+                defaulted = arg.arg in default_names
+                detail.append({"name": arg.arg, "type": ann, "hasDefault": defaulted})
+                rendered.append(f"{arg.arg}: {ann}" if ann else arg.arg)
+            ret = annotation(item.returns)
+            sig = f"{item.name}({', '.join(rendered)})"
+            if ret:
+                sig += f" -> {ret}"
+            out.append((item.name, detail, sig))
+        return out
+
     if wanted:
         for cls in classes:
-            if cls.name != wanted:
-                continue
-            methods = [
-                item.name
-                for item in cls.body
-                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and not item.name.startswith("_")
-            ]
-            detail = [
-                {"name": "operations", "type": "str[]", "hasDefault": False},
-                {"name": "arguments", "type": "any[][]", "hasDefault": False},
-            ]
-            return cls.name, detail, f"{cls.name} \u00b7 " + "/".join(methods)
+            if cls.name == wanted:
+                methods = [
+                    item.name
+                    for item in cls.body
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and not item.name.startswith("_")
+                ]
+                detail = [
+                    {"name": "operations", "type": "str[]", "hasDefault": False},
+                    {"name": "arguments", "type": "any[][]", "hasDefault": False},
+                ]
+                return cls.name, detail, f"{cls.name} \u00b7 " + "/".join(methods)
 
     ordered = [cls for cls in classes if cls.name == "Solution"] + [
         cls for cls in classes if cls.name != "Solution"
     ]
+    pool = []
     for cls in ordered:
         if cls.name in ("ListNode", "TreeNode", "Node"):
             continue
-        for item in cls.body:
-            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and not item.name.startswith("_"):
-                args = item.args.args[1:]
-                defaults = item.args.defaults
-                first_default = len(args) - len(defaults)
-                params = []
-                rendered = []
-                for index, arg in enumerate(args):
-                    ann = annotation(arg.annotation)
-                    params.append(
-                        {
-                            "name": arg.arg,
-                            "type": ann,
-                            "hasDefault": index >= first_default,
-                        }
-                    )
-                    rendered.append(f"{arg.arg}: {ann}" if ann else arg.arg)
-                ret = annotation(item.returns)
-                signature = f"{item.name}({', '.join(rendered)})"
-                if ret:
-                    signature += f" -> {ret}"
-                return item.name, params, signature
-    return None, [], ""
+        pool.extend(methods_of(cls))
+    chosen = _choose_method(pool, names)
+    if chosen is None:
+        return _regex_signature(source, wanted, names)
+    return chosen
 
 
 def params_detail(fn) -> list[dict]:
@@ -1175,7 +1762,7 @@ def _run_inner(path: str | None, namespace: dict | None, opts: dict) -> dict:
         case["number"] = index
 
     hint = _design_hint(cases)
-    report["method"], report["paramsDetail"], report["signature"] = ast_signature(source, hint)
+    report["method"], report["paramsDetail"], report["signature"] = ast_signature(source, hint, _example_param_names(cases))
     unordered = bool(re.search(r"\bany order\b", source, re.I))
     report["unordered"] = unordered
 
@@ -1418,6 +2005,13 @@ def _print_run_report(report: dict) -> None:
 
 def run(path: str | None = None, namespace: dict | None = None, argv: list[str] | None = None) -> bool:
     """Entry point used by the footer in every problem file."""
+    # The IDE reads the JSON report as UTF-8; make sure the pipe writes UTF-8
+    # even on systems whose console code page is not UTF-8 (e.g. cp1252).
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     argv = list(argv or [])
     opts = _parse_cli(argv)
 
